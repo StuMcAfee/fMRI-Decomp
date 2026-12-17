@@ -4,7 +4,8 @@
 #      own; filters, spectra and circular shifts stay within each run);
 #   2. the rest run split into its first and second half (each the length of one task run);
 #   3. the parcel pipeline on the joined task runs and on the two rest halves;
-#   4. the comparison: reproducibility of component maps, partitions and connectivity between rest halves and between
+#   4. the comparison: parcel reliability, signal and noise, task minus rest on equal-length pieces (rest halves,
+#      task runs) with its reproducibility; reproducibility of component maps, partitions and connectivity between rest halves and between
 #      task runs (independent data of equal length), and the whole rest run against the joined task runs.
 # Usage: bash scripts/taskrest_compare.lsf <rest run> <task run 1> <task run 2> [config] [label]
 # Outputs: outputs/sessions/<label>/ (comparison), outputs/route_b_surf/<label>_{task_joined,rest_half1,rest_half2},
@@ -36,5 +37,6 @@ done
     --output "rest=$PP/$REST" --output "task joined=$PP/$J" --output "rest half 1=$PP/$H1" --output "rest half 2=$PP/$H2" \
     --output "task run 1=$PP/$T1R" --output "task run 2=$PP/$T2R" \
     --pair "rest halves=$PP/$H1,$PP/$H2" --pair "task runs=$PP/$T1R,$PP/$T2R" --pair "rest vs task joined=$PP/$REST,$PP/$J" \
+    --state-rest "$PP/$H1" --state-rest "$PP/$H2" --state-task "$PP/$T1R" --state-task "$PP/$T2R" \
     || fail "comparison failed"
 echo "== done $(date): $PWD/outputs/sessions/$LABEL/rest_task_comparison.md"

@@ -93,12 +93,13 @@ def reliability_floor(T: int, tr: float, band, max_error: float = 0.15) -> float
     return float(1.0 / (1.0 + 2.0 * max_error / s))
 
 
-def reliability(z: np.ndarray, tr: float, band, segments=None) -> np.ndarray:
-    """Signal share of each whitened parcel signal's slow-band variance: 1 - expected noise / observed (unit noise)."""
+def reliability(z: np.ndarray, tr: float, band, segments=None, noise_scale: float = 1.0) -> np.ndarray:
+    """Signal share of each whitened parcel signal's slow-band variance: 1 - expected noise / observed (unit noise,
+    times noise_scale when dimensions have been projected out); filters and band fraction within runs (segments)."""
     from .regions import band_fraction, band_pass
-    vb = band_pass(z, tr, band).var(1)
+    vb = band_pass(z, tr, band, segments).var(1)
     with np.errstate(divide="ignore", invalid="ignore"):
-        return 1.0 - band_fraction(z.shape[1], tr, band) / vb
+        return 1.0 - band_fraction(z.shape[1], tr, band, segments) * noise_scale / vb
 
 
 def node_count(ids: np.ndarray, winner: np.ndarray, adjacent_pairs: np.ndarray) -> dict:
@@ -466,7 +467,9 @@ def run(input_dir, cfg: dict, out_dir, resources=None, n_jobs: int | None = None
            "k": k3, "k_capped": bool(k_rule > P_["k_max"]), "mp_edge": dim3["mp_edge"],
            "eigenvalues_top": [round(float(x), 3) for x in dim3["eigenvalues"][:60]]}
     noise_scale = (T - nuis - q) / max(T - nuis, 1)                   # unit noise reduced by the removed dimensions
-    rel = reliability(Z, tr, band, segs)
+    rel = reliability(Z, tr, band, segs, noise_scale)
+    # the same before stage 2 (rest versus task, user 2026-12-17: a state difference should not depend on what stage 2 removed)
+    rel_raw = reliability(pr["zb"], tr, band, segs)
     # signal amplitude and thermal noise per parcel in physical units (BOLD-like dR2*, 1/s), both over the analysis
     # band: noise SD = whitening scale x sqrt(band share of white noise); signal SD = noise-corrected in-band SD
     from .regions import band_pass as _bp
@@ -475,6 +478,7 @@ def run(input_dir, cfg: dict, out_dir, resources=None, n_jobs: int | None = None
     bf = band_fraction(T, tr, band, segs)
     noise_sd_band = sd_b * np.sqrt(bf * noise_scale)
     signal_sd_band = sd_b * np.sqrt(np.clip(_bp(Z, tr, band, segs).var(1) - bf * noise_scale, 0, None))
+    signal_sd_band_raw = sd_b * np.sqrt(np.clip(_bp(pr["zb"], tr, band, segs).var(1) - bf, 0, None))
     # floor for the noise-corrected integration measures (user, 2026-11-23): the lowest reliability at which the
     # correction factor 1/sqrt(reliability) is known within correction_error_max, given the in-band degrees of freedom
     # (two per frequency bin in the band); map-based measures (winner-take-all, dominance, node count) use every parcel
@@ -594,6 +598,8 @@ def run(input_dir, cfg: dict, out_dir, resources=None, n_jobs: int | None = None
                                        "yeo17": list(nets17) if nets17 is not None else [""] * len(ids),
                                        "reliability": [num(v) for v in rel], "reliable": reliable.astype(int).tolist(),
                                        "signal_sd_band": [round(float(v), 5) for v in signal_sd_band],
+                                       "reliability_before_stage2": [num(v) for v in rel_raw],
+                                       "signal_sd_band_before_stage2": [round(float(v), 5) for v in signal_sd_band_raw],
                                        "noise_sd_band": [round(float(v), 5) for v in noise_sd_band],
                                        "winner": (wta["win"].tolist() if wta else [-1] * len(ids)),
                                        "dominance": (wta["category"].tolist() if wta else [""] * len(ids)),

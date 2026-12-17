@@ -290,6 +290,9 @@ def main(argv=None) -> int:
     pcmp.add_argument("--pair", action="append", default=[], help="name=folderA,folderB (repeatable)")
     pcmp.add_argument("--out", required=True)
     pcmp.add_argument("--config", default=None)
+    pcmp.add_argument("--state-rest", action="append", default=[], help="rest piece for the reliability contrast (twice: the two halves)")
+    pcmp.add_argument("--state-task", action="append", default=[], help="task piece for the reliability contrast (twice: the two runs)")
+    pcmp.add_argument("--resources", default=None, help="fs32k resources for the figures (default outputs/atlases_fs32k)")
     rb = sub.add_parser("route-b", help="route B on one run: region shares, BOLD-like connectivity, integration with circular-shift nulls")
     rb.add_argument("--frontend-dir", required=True, help="front end of the run (maps, nuisance basis, echo paths in done.json)")
     rb.add_argument("--anat-dir", required=True, help="anatomy folder (labels_<atlas>.nii.gz, regions_<atlas>.json)")
@@ -570,7 +573,10 @@ def main(argv=None) -> int:
         from . import parcel_compare
         singles = dict(o.split("=", 1) for o in args.output)
         pairs = {n: tuple(v.split(",", 1)) for n, v in (p_.split("=", 1) for p_ in args.pair)}
-        parcel_compare.compare(singles, pairs, args.out)
+        st = (args.state_rest, args.state_task) if args.state_rest or args.state_task else None
+        from pathlib import Path as _P
+        res_dir = args.resources or str(_P(__file__).resolve().parents[2] / "outputs" / "atlases_fs32k")
+        parcel_compare.compare(singles, pairs, args.out, state=st, resources=res_dir)
         print(open(f"{args.out}/rest_task_comparison.md").read())
     elif args.cmd == "route-b":
         from . import regions

@@ -158,3 +158,26 @@ def test_concat_keeps_signals_and_unit_noise(tmp_path):
     assert min(r) > 0.95
     pc.subset(exps[0][0], tmp_path / "half", 0, 150)
     assert len(pi.load_inputs(tmp_path / "half")["frames"]) == 150
+
+
+def test_state_contrast_finds_a_network_wide_reliability_rise(tmp_path):
+    """Task raises reliability by 0.2 in one network only: the contrast finds it there, reproducibly, and not elsewhere."""
+    from mejoint import io, parcel_compare as pc
+    g = np.random.default_rng(3)
+    n = 400
+    nets = np.where(np.arange(n) < 100, "Default", "Vis")
+    base = g.uniform(0.3, 0.6, n)
+    dirs = []
+    for name, up in (("h1", 0.0), ("h2", 0.0), ("t1", 0.2), ("t2", 0.2)):
+        rel = base + np.where(nets == "Default", up, 0.0) + 0.03 * g.standard_normal(n)
+        d = tmp_path / name
+        d.mkdir()
+        io.write_tsv(d / "parcels.tsv", {"parcel": list(range(1, n + 1)), "yeo7": list(nets), "reliability": rel.tolist(),
+                                         "signal_sd_band": (rel * 0.4).tolist(), "noise_sd_band": [0.4] * n})
+        dirs.append(d)
+    sc = pc.state_contrast(dirs[:2], dirs[2:])
+    rel = sc["measures"]["reliability"]
+    assert abs(rel["networks"]["Default"]["diff"] - 0.2) < 0.02 and abs(rel["networks"]["Vis"]["diff"]) < 0.02
+    assert rel["networks"]["Default"]["sign_agree_up"] > 0.95
+    assert rel["diff_reproducibility_r"] > 0.7                 # expected about 0.81 at this noise
+    assert abs(sc["measures"]["noise_sd_band"]["task_over_rest_median"] - 1.0) < 1e-9
