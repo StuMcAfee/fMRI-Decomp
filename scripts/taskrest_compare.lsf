@@ -1,0 +1,40 @@
+#!/bin/bash
+# Rest versus task, final job (after every run's surface steps and parcel pipeline):
+#   1. the two task runs joined at the parcel level (parcel-concat: each run scaled to unit noise and demeaned on its
+#      own; filters, spectra and circular shifts stay within each run);
+#   2. the rest run split into its first and second half (each the length of one task run);
+#   3. the parcel pipeline on the joined task runs and on the two rest halves;
+#   4. the comparison: reproducibility of component maps, partitions and connectivity between rest halves and between
+#      task runs (independent data of equal length), and the whole rest run against the joined task runs.
+# Usage: bash scripts/taskrest_compare.lsf <rest run> <task run 1> <task run 2> [config] [label]
+# Outputs: outputs/sessions/<label>/ (comparison), outputs/route_b_surf/<label>_{task_joined,rest_half1,rest_half2},
+#          outputs/parcel_pipeline/<label>_{...}
+set -uo pipefail
+REST="${1:-}"; T1R="${2:-}"; T2R="${3:-}"; CFG="${4:-configs/taskrest.yaml}"; LABEL="${5:-taskrest}"
+PY="${MEJOINT_PY:-$HOME/miniconda3_new/envs/mejoint/bin/python}"
+fail() { echo "PREFLIGHT FAILED: $*" >&2; exit 2; }
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+EX="outputs/route_b_surf"; PP="outputs/parcel_pipeline"
+for r in "$REST" "$T1R" "$T2R"; do
+    [ -f "$EX/$r/ico1002_7/parcel_channels.npz" ] || fail "no icosahedral export for $r (surface_labels.lsf)"
+    [ -f "$PP/$r/pipeline.json" ] || fail "no parcel pipeline output for $r (parcel_pipeline.lsf)"
+done
+echo "== rest vs task | $LABEL | $(date) | host $(hostname) | job ${LSB_JOBID:-interactive} | git $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
+J="${LABEL}_task_joined"; H1="${LABEL}_rest_half1"; H2="${LABEL}_rest_half2"
+"$PY" -m mejoint.cli parcel-concat --exports "$EX/$T1R/ico1002_7" "$EX/$T2R/ico1002_7" --out "$EX/$J/ico1002_7" || fail "joining failed"
+NREST="$("$PY" -c "import numpy as np, sys; z=np.load(sys.argv[1]); print(len(z['frames']))" "$EX/$REST/ico1002_7/parcel_channels.npz")"
+HALF=$((NREST / 2))
+echo "rest frames: $NREST; halves of $HALF"
+"$PY" -m mejoint.cli parcel-subset --export "$EX/$REST/ico1002_7" --out "$EX/$H1/ico1002_7" --start 0 --stop "$HALF" || fail "subset failed"
+"$PY" -m mejoint.cli parcel-subset --export "$EX/$REST/ico1002_7" --out "$EX/$H2/ico1002_7" --start "$HALF" --stop $((2 * HALF)) || fail "subset failed"
+for n in "$J" "$H1" "$H2"; do
+    echo; echo "== [parcel pipeline] $n $(date)"
+    "$PY" -m mejoint.cli parcel-pipeline --config "$CFG" --input "$EX/$n/ico1002_7" --out "$PP/$n" || fail "parcel pipeline failed for $n"
+done
+"$PY" -m mejoint.cli rest-task-compare --out "outputs/sessions/$LABEL" \
+    --output "rest=$PP/$REST" --output "task joined=$PP/$J" --output "rest half 1=$PP/$H1" --output "rest half 2=$PP/$H2" \
+    --output "task run 1=$PP/$T1R" --output "task run 2=$PP/$T2R" \
+    --pair "rest halves=$PP/$H1,$PP/$H2" --pair "task runs=$PP/$T1R,$PP/$T2R" --pair "rest vs task joined=$PP/$REST,$PP/$J" \
+    || fail "comparison failed"
+echo "== done $(date): $PWD/outputs/sessions/$LABEL/rest_task_comparison.md"

@@ -275,6 +275,21 @@ def main(argv=None) -> int:
     ips.add_argument("--root", default="outputs/inject")
     ips.add_argument("--out", default="outputs/inject/parcels_summary")
     ips.add_argument("--config", default=None)
+    pc_ = sub.add_parser("parcel-concat", help="join icosahedral exports of several runs at the parcel level (task runs)")
+    pc_.add_argument("--exports", nargs="+", required=True)
+    pc_.add_argument("--out", required=True)
+    pc_.add_argument("--config", default=None)
+    psub = sub.add_parser("parcel-subset", help="a part of one icosahedral export (e.g. a half of a rest run)")
+    psub.add_argument("--export", required=True)
+    psub.add_argument("--out", required=True)
+    psub.add_argument("--start", type=int, required=True)
+    psub.add_argument("--stop", type=int, required=True)
+    psub.add_argument("--config", default=None)
+    pcmp = sub.add_parser("rest-task-compare", help="compare parcel pipeline outputs (rest vs task)")
+    pcmp.add_argument("--output", action="append", default=[], help="name=folder of a parcel pipeline output (repeatable)")
+    pcmp.add_argument("--pair", action="append", default=[], help="name=folderA,folderB (repeatable)")
+    pcmp.add_argument("--out", required=True)
+    pcmp.add_argument("--config", default=None)
     rb = sub.add_parser("route-b", help="route B on one run: region shares, BOLD-like connectivity, integration with circular-shift nulls")
     rb.add_argument("--frontend-dir", required=True, help="front end of the run (maps, nuisance basis, echo paths in done.json)")
     rb.add_argument("--anat-dir", required=True, help="anatomy folder (labels_<atlas>.nii.gz, regions_<atlas>.json)")
@@ -545,6 +560,18 @@ def main(argv=None) -> int:
         paths = sorted(Path(args.root).glob("*/parcels_*/recovery_parcels.json"))
         inject_parcels.summary(paths, args.out)
         print(open(f"{args.out}/injection_parcels_summary.md").read())
+    elif args.cmd == "parcel-concat":
+        from . import parcel_concat
+        print(parcel_concat.concat(args.exports, args.out)["segments"])
+    elif args.cmd == "parcel-subset":
+        from . import parcel_concat
+        parcel_concat.subset(args.export, args.out, args.start, args.stop)
+    elif args.cmd == "rest-task-compare":
+        from . import parcel_compare
+        singles = dict(o.split("=", 1) for o in args.output)
+        pairs = {n: tuple(v.split(",", 1)) for n, v in (p_.split("=", 1) for p_ in args.pair)}
+        parcel_compare.compare(singles, pairs, args.out)
+        print(open(f"{args.out}/rest_task_comparison.md").read())
     elif args.cmd == "route-b":
         from . import regions
         regions.run_dir(args.frontend_dir, args.anat_dir, cfg, args.out, atlas=args.atlas, common_ids_file=args.common_ids)

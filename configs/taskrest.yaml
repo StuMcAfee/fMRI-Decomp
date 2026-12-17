@@ -1,0 +1,5 @@
+# Rest-versus-task study (healthy volunteer, user 2026-12-17): the patients' 4-echo protocol, so the default settings
+# apply; every frame of each run is used (rest 10 min, task runs 5 min each), instead of the patients' common 797.
+extends: default
+regions:
+  n_volumes_common: null

@@ -68,10 +68,16 @@ def ico_anatomy(resources, n_left: int = 938) -> dict:
 
 
 # ------------------------------------------------------------------ measures
-def high_pass(x: np.ndarray, tr: float, f_min: float) -> np.ndarray:
+def high_pass(x: np.ndarray, tr: float, f_min: float, segments=None) -> np.ndarray:
     """FFT high-pass of each row (frequencies below f_min removed, mean removed): with stage2_removal = high_only,
     flagged components are projected out only above f_min, leaving their in-band part in the data."""
     x = np.asarray(x, float)
+    if segments is not None and len(segments) > 1:
+        out, i = [], 0
+        for n in segments:
+            out.append(high_pass(x[..., i:i + int(n)], tr, f_min))
+            i += int(n)
+        return np.concatenate(out, axis=-1)
     F = np.fft.rfft(x - x.mean(-1, keepdims=True), axis=-1)
     F[..., np.fft.rfftfreq(x.shape[-1], tr) < f_min] = 0
     return np.fft.irfft(F, n=x.shape[-1], axis=-1)
@@ -87,7 +93,7 @@ def reliability_floor(T: int, tr: float, band, max_error: float = 0.15) -> float
     return float(1.0 / (1.0 + 2.0 * max_error / s))
 
 
-def reliability(z: np.ndarray, tr: float, band) -> np.ndarray:
+def reliability(z: np.ndarray, tr: float, band, segments=None) -> np.ndarray:
     """Signal share of each whitened parcel signal's slow-band variance: 1 - expected noise / observed (unit noise)."""
     from .regions import band_fraction, band_pass
     vb = band_pass(z, tr, band).var(1)
@@ -190,20 +196,25 @@ def remove_first_pattern(R: np.ndarray) -> np.ndarray:
     return out
 
 
-def pr_null(z: np.ndarray, noise_var: np.ndarray, tr: float, band, n: int, min_shift: int, rng) -> dict:
+def pr_null(z: np.ndarray, noise_var: np.ndarray, tr: float, band, n: int, min_shift: int, rng, segments=None) -> dict:
     """Circular-shift null (each parcel's band-passed signal shifted by its own random lag): the participation ratio
     (all patterns and without the first) per surrogate, and for every edge the mean and SD of its noise-corrected
     correlation over the surrogates (accumulated, not stored), for the edge test."""
     from .regions import band_fraction, band_pass
     T = z.shape[1]
-    xb = band_pass(np.asarray(z, float), tr, band)
+    xb = band_pass(np.asarray(z, float), tr, band, segments)
     P = xb.shape[0]
-    nb = np.asarray(noise_var, float) * band_fraction(T, tr, band)
+    nb = np.asarray(noise_var, float) * band_fraction(T, tr, band, segments)
+    segs = [T] if not segments else [int(x) for x in segments]
+    starts = np.cumsum([0] + segs[:-1])
+
+    def shift(row, rr):                                                # each run shifted on its own (circularly)
+        return np.concatenate([np.roll(row[a:a + L_], int(rr.integers(min(min_shift, L_ // 3), L_ - min(min_shift, L_ // 3) + 1)))
+                               for a, L_ in zip(starts, segs)])
     pr, pr1 = np.zeros(n), np.zeros(n)
     s1, s2, cnt = np.zeros((P, P)), np.zeros((P, P)), np.zeros((P, P))
     for i in range(n):
-        lags = rng.integers(min_shift, T - min_shift + 1, P)
-        xs = np.stack([np.roll(xb[p], int(lags[p])) for p in range(P)])
+        xs = np.stack([shift(xb[p], rng) for p in range(P)])
         C = xs @ xs.T / T
         sig = np.diag(C) - nb
         ok = sig > 0
@@ -250,12 +261,13 @@ def significant_edges(corr: np.ndarray, null: dict, q: float = 0.05) -> np.ndarr
     return S | S.T
 
 
-def integration(z: np.ndarray, noise_var: np.ndarray, tr: float, band, partitions: dict, null=None, fdr_q: float = 0.05) -> dict:
+def integration(z: np.ndarray, noise_var: np.ndarray, tr: float, band, partitions: dict, null=None, fdr_q: float = 0.05,
+                segments=None) -> dict:
     """Integration measures on one parcel set: noise-corrected in-band correlations (route B's coupling), the
     participation ratio (all patterns / without the first) from them, and per partition the participation
     coefficient (mean over nodes and per parcel) and segregation on the positive weights (clipped at 1)."""
     from . import regions
-    cp = regions.coupling(z, noise_var, tr, band)
+    cp = regions.coupling(z, noise_var, tr, band, segments=segments)
     corr = cp["corr"]
     out = {"n_parcels": int(z.shape[0]), "n_with_signal": int(np.isfinite(np.diag(corr)).sum()),
            "pr": regions.participation_ratio(corr), "pr_resid": regions.participation_ratio_residual(corr),
@@ -267,6 +279,7 @@ def integration(z: np.ndarray, noise_var: np.ndarray, tr: float, band, partition
     # graph: correlations beyond the brain-wide pattern, positive, edges reliably above chance (user, 2026-11-23)
     corr_b = remove_first_pattern(corr)
     out["corr_beyond_first"] = True
+    out["corr_b"] = corr_b
     W = positive_weights(corr_b)
     if null is not None and "edge_sd" in null:                         # keep only edges reliably above chance
         S = significant_edges(corr_b, null, fdr_q)
@@ -364,6 +377,9 @@ def run(input_dir, cfg: dict, out_dir, resources=None, n_jobs: int | None = None
     ok = pr["ok"]
     ids = np.asarray(inp["ids"])[ok]
     T = pr["zb"].shape[1]
+    segs = inp.get("segments")                                         # concatenated runs (parcel_concat.py), else None
+    if segs is not None and sum(segs) != T:
+        raise ValueError(f"segments {segs} do not add up to the {T} frames")
     nuis = int(inp["nuisance_rank"])
     anat = ico_anatomy(resources)
     n_total = anat["n"]
@@ -405,7 +421,7 @@ def run(input_dir, cfg: dict, out_dir, resources=None, n_jobs: int | None = None
             stop = "fewer than 2 components with reliable maps"
             break
         ica = pi.spatial_ica(Z, k, seeds(rnd), n_jobs=n_jobs)
-        sp = pi.spectral_measures(ica["tc"], tr, band, resp_hz=resp or 0.3, high_hz=P_["high_hz"], noise_var=ica["tc_noise_var"])
+        sp = pi.spectral_measures(ica["tc"], tr, band, resp_hz=resp or 0.3, high_hz=P_["high_hz"], noise_var=ica["tc_noise_var"], segments=segs)
         s0 = pi.s0_coupling(ica["maps"], Z, CW, pr["rho"], folds)
         lo = pi.leftover_coupling(ica["maps"], Z, CW, pr["rho"], nulls, folds)
         coh = pi.spatial_coherence(ica["maps"], adj_rows)
@@ -426,14 +442,14 @@ def run(input_dir, cfg: dict, out_dir, resources=None, n_jobs: int | None = None
             break
         rm = ica["tc"][fl]
         if P_["stage2_removal"] == "high_only":                        # remove only the part above high_hz (injection test)
-            rm = high_pass(rm, tr, float(P_["high_hz"]))
+            rm = high_pass(rm, tr, float(P_["high_hz"]), segs)
         removed += list(rm)
         Z = pi.remove_components(Z, rm)
         CW = np.stack([pi.remove_components(CW[:, c], rm) for c in range(CW.shape[1])], 1)
         nulls = [pi.remove_components(n, rm) for n in nulls]
     q = len(removed)
     rm_all = np.array(removed) if q else np.zeros((0, T))
-    den = pi.denoise_output(out, Path(input_dir), inp, pr, rm_all, np.ones(q, bool), tr, band, nets7 if nets7 is not None else [""] * len(ids), nuis)
+    den = pi.denoise_output(out, Path(input_dir), inp, pr, rm_all, np.ones(q, bool), tr, band, nets7 if nets7 is not None else [""] * len(ids), nuis, segs)
 
     # ---- stage 3: networks on the cleaned signal (thermal-noise threshold)
     df3 = T - nuis - 1 - q
@@ -450,15 +466,15 @@ def run(input_dir, cfg: dict, out_dir, resources=None, n_jobs: int | None = None
            "k": k3, "k_capped": bool(k_rule > P_["k_max"]), "mp_edge": dim3["mp_edge"],
            "eigenvalues_top": [round(float(x), 3) for x in dim3["eigenvalues"][:60]]}
     noise_scale = (T - nuis - q) / max(T - nuis, 1)                   # unit noise reduced by the removed dimensions
-    rel = reliability(Z, tr, band)
+    rel = reliability(Z, tr, band, segs)
     # signal amplitude and thermal noise per parcel in physical units (BOLD-like dR2*, 1/s), both over the analysis
     # band: noise SD = whitening scale x sqrt(band share of white noise); signal SD = noise-corrected in-band SD
     from .regions import band_pass as _bp
     Rk = np.asarray(inp["R"], float)[ok]
     sd_b = np.sqrt(np.asarray(inp["noise_var"], float)[ok] * (1 + pr["rho"] ** 2)) / Rk[:, 0, 0] * 1000.0
-    bf = band_fraction(T, tr, band)
+    bf = band_fraction(T, tr, band, segs)
     noise_sd_band = sd_b * np.sqrt(bf * noise_scale)
-    signal_sd_band = sd_b * np.sqrt(np.clip(_bp(Z, tr, band).var(1) - bf * noise_scale, 0, None))
+    signal_sd_band = sd_b * np.sqrt(np.clip(_bp(Z, tr, band, segs).var(1) - bf * noise_scale, 0, None))
     # floor for the noise-corrected integration measures (user, 2026-11-23): the lowest reliability at which the
     # correction factor 1/sqrt(reliability) is known within correction_error_max, given the in-band degrees of freedom
     # (two per frequency bin in the band); map-based measures (winner-take-all, dominance, node count) use every parcel
@@ -478,7 +494,7 @@ def run(input_dir, cfg: dict, out_dir, resources=None, n_jobs: int | None = None
     comp3, wta = [], None
     if k3 >= 2:
         ica3 = pi.spatial_ica(Z, k3, seeds(100), n_jobs=n_jobs)
-        sp3 = pi.spectral_measures(ica3["tc"], tr, band, resp_hz=resp or 0.3, high_hz=P_["high_hz"], noise_var=ica3["tc_noise_var"])
+        sp3 = pi.spectral_measures(ica3["tc"], tr, band, resp_hz=resp or 0.3, high_hz=P_["high_hz"], noise_var=ica3["tc_noise_var"], segments=segs)
         s03 = pi.s0_coupling(ica3["maps"], Z, CW, pr["rho"], folds)
         lo3 = pi.leftover_coupling(ica3["maps"], Z, CW, pr["rho"], nulls, folds)
         coh3 = pi.spatial_coherence(ica3["maps"], adj_rows)
@@ -539,13 +555,17 @@ def run(input_dir, cfg: dict, out_dir, resources=None, n_jobs: int | None = None
                      "data-driven": np.asarray(ddlab)[idx].astype(object)}
             null = None
             if name.startswith("main") or name.startswith("A"):
-                null = pr_null(Z[idx], nv[idx], tr, band, int(P_["n_null"]), min_shift, rng)
+                null = pr_null(Z[idx], nv[idx], tr, band, int(P_["n_null"]), min_shift, rng, segs)
                 if name.startswith("main"):
                     main_null = null
             else:
                 null = main_null                                       # same parcels as the main set
-            sets[name] = {"idx": idx, **integration(Z[idx], nv[idx], tr, band, parts, null, float(P_["edge_fdr_q"]))}
-    res["integration"] = {name: {k_: v for k_, v in s.items() if k_ not in ("W", "pc_map", "idx")} for name, s in sets.items()}
+            sets[name] = {"idx": idx, **integration(Z[idx], nv[idx], tr, band, parts, null, float(P_["edge_fdr_q"]), segs)}
+    res["integration"] = {name: {k_: v for k_, v in s.items() if k_ not in ("W", "pc_map", "idx", "corr_b")} for name, s in sets.items()}
+    if "main: reliable parcels" in sets:                               # for comparisons between runs (parcel_compare.py)
+        mset = sets["main: reliable parcels"]
+        np.savez_compressed(out / "connectivity.npz", ids=ids[mset["idx"]], corr_beyond_first=mset["corr_b"].astype(np.float32),
+                            W=mset["W"].astype(np.float32))
     for name in list(sets):                                            # the null's edge arrays are large: not kept
         sets[name].pop("edge_null", None)
 
@@ -581,7 +601,8 @@ def run(input_dir, cfg: dict, out_dir, resources=None, n_jobs: int | None = None
                                        "strongest": (wta["win_full"].tolist() if wta else [-1] * len(ids)),
                                        **{f"pc_{p}": [num(v) for v in pcmap[p]] for p in pcmap}})
     np.savez_compressed(out / "stage3.npz", ids=ids, maps=wta["maps"] if wta else np.zeros((len(ids), 0)),
-                        tc=wta["tc"] if wta else np.zeros((0, T)), winner=win_r, reliability=rel)
+                        tc=wta["tc"] if wta else np.zeros((0, T)), winner=win_r, reliability=rel,
+                        strongest=wta["win_full"] if wta else -np.ones(len(ids), int))
     io.write_json(out / "pipeline.json", {**res, **io.provenance(cfg, {})})
     io.write_text(out / "pipeline.md", render(res))
     try:

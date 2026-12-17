@@ -11,10 +11,10 @@
 #   S4  route B with the surface-based Schaefer parcels (sensitivity, outputs/route_b_surf/<run>/200_7) and the
 #       icosahedral parcel time courses in the connectivity model's parcel order (outputs/route_b_surf/<run>/ico1002_7:
 #       bold.ptseries.nii, s0.ptseries.nii, parcels.tsv).
-# Usage: bash scripts/surface_labels.lsf <run name> [config.yaml]
+# Usage: bash scripts/surface_labels.lsf <run name> [config.yaml] [FreeSurfer subject name, default: the run name]
 #   (pilot: bash scripts/surface_labels.lsf pilot_me3 outputs/pilot/pilot_me3/config_pass2.yaml)
 set -uo pipefail
-NAME="${1:-}"; CFG="${2:-}"
+NAME="${1:-}"; CFG="${2:-}"; FSNAME="${3:-$1}"   # 3rd argument: FreeSurfer subject when several runs share one T1
 PY="${MEJOINT_PY:-$HOME/miniconda3_new/envs/mejoint/bin/python}"
 WB="${WB_COMMAND:-$HOME/miniconda3_new/envs/workbench/bin/wb_command}"
 FSMOD="${FS_MODULE:-freesurfer/7.4.1}"
@@ -24,7 +24,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" PYTHONUNBUFFERED=1
 [ -n "$NAME" ] || fail "first argument: run name"
 CFGARG=(); if [ -n "$CFG" ]; then [ -f "$CFG" ] || fail "no config $CFG"; CFGARG=(--config "$CFG"); fi
-SD="outputs/freesurfer/$NAME"; A="outputs/anatomy/$NAME"; FE="outputs/phase2/$NAME/mc"; RES="outputs/atlases_fs32k"
+SD="outputs/freesurfer/$FSNAME"; A="outputs/anatomy/$NAME"; FE="outputs/phase2/$NAME/mc"; RES="outputs/atlases_fs32k"
 S="outputs/surface/$NAME"; AS="outputs/anatomy_surf/$NAME"; RB="outputs/route_b_surf/$NAME"
 [ -f "$SD/scripts/recon-all.done" ] || fail "recon-all not finished for $NAME ($SD)"
 for f in "$A/t1.nii.gz" "$A/epi_mean.nii.gz" "$A/t12epi.mat" "$A/gm_epi.nii.gz" "$A/csf_epi.nii.gz" "$FE/analysis_mask.nii.gz"; do

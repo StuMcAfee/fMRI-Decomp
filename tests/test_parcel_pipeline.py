@@ -121,3 +121,40 @@ def test_reliability_floor_from_correction_precision():
     r = pp.reliability_floor(797, 0.75, (0.01, 0.1), 0.15)
     assert 0.28 < r < 0.34
     assert pp.reliability_floor(531, 0.75, (0.01, 0.1), 0.15) > r
+
+
+def test_concat_keeps_signals_and_unit_noise(tmp_path):
+    """Joining two runs: channels scaled to unit noise per run (BOLD-like signal unchanged), segments recorded,
+    parcels missing in one run dropped; subset keeps the chosen frames."""
+    import json
+    from mejoint import parcel_concat as pc
+    from mejoint import parcel_ica as pi
+    from mejoint import parcel_sim as ps
+    exps = []
+    for i, scale in enumerate((1.0, 3.0)):
+        d = ps.simulate(200, T=300, reliability=0.5, seed=40 + i)
+        e = tmp_path / f"e{i}"
+        e.mkdir()
+        s = np.sqrt(scale)
+        nv = np.full(200, scale)
+        nvox = np.full(200, 10)
+        if i == 1:
+            nv[5] = np.nan
+            nvox[5] = 0
+        np.savez(e / "parcel_channels.npz", a=d["a"], b=d["b"], c0=d["c0"] * s, c1=d["c1"] * s, r=d["r"] * s, R=d["R"] * s,
+                 noise_var=nv, n_voxels=nvox, nuisance_rank=10, frames=np.arange(300))
+        (e / "export.json").write_text(json.dumps({"atlas": "ico1002_7", "tr_s": 0.75}))
+        exps.append((e, d))
+    out = pc.concat([exps[0][0], exps[1][0]], tmp_path / "cat")
+    assert out["segments"] == [300, 300] and out["n_parcels_in_all_runs"] == 199
+    inp = pi.load_inputs(tmp_path / "cat")
+    assert inp["segments"] == [300, 300] and inp["nuisance_rank"] == 21
+    pr = pi.prepare(inp["c0"], inp["c1"], inp["R"], inp["noise_var"], inp["r"], inp["frames"])
+    assert not pr["ok"][5] and abs(np.median(pr["null_channels"][0].var(1)) - 1) < 0.1
+    # the whitened BOLD-like signal of run 2's part equals run 2's own whitened signal (up to the averaged R)
+    own = pi.prepare(exps[1][1]["c0"], exps[1][1]["c1"], exps[1][1]["R"], np.ones(200))["zb"]
+    ok = pr["ok"]
+    r = [np.corrcoef(pr["zb"][j, 300:], own[np.flatnonzero(ok)[j]])[0, 1] for j in range(0, 150, 15)]
+    assert min(r) > 0.95
+    pc.subset(exps[0][0], tmp_path / "half", 0, 150)
+    assert len(pi.load_inputs(tmp_path / "half")["frames"]) == 150

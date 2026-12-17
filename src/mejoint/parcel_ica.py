@@ -113,16 +113,28 @@ def spatial_ica(z: np.ndarray, k: int, seeds, n_jobs: int | None = 1) -> dict:
 
 # ---------------------------------------------------------------- 4: measurements
 def spectral_measures(tc: np.ndarray, tr: float, band=(0.01, 0.10), resp_hz: float | None = None,
-                      resp_halfwidth: float = 0.03, high_hz: float = 0.12, noise_var=None) -> dict:
+                      resp_halfwidth: float = 0.03, high_hz: float = 0.12, noise_var=None, segments=None) -> dict:
     """Per component: shares of the time course's signal power in the analysis band, above high_hz, and at the
     breathing frequency and its first harmonic (folded at Nyquist); the strongest narrow peak above high_hz (smoothed
     peak / median power there) and its frequency. With noise_var (thermal noise variance of each time course, from
     spatial_ica), the flat thermal-noise power is subtracted first, so a weak component's noise does not read as
     high-frequency signal; shares are then of the noise-debiased power (negative bins clipped at zero)."""
     tc = np.asarray(tc, np.float64)
-    T = tc.shape[1]
-    f = np.fft.rfftfreq(T, tr)
-    P = np.abs(np.fft.rfft(tc - tc.mean(1, keepdims=True), axis=1)) ** 2
+    if segments is not None and len(segments) > 1:                   # concatenated runs: average of the runs' periodograms
+        n = int(min(segments))
+        parts, i = [], 0
+        for L_ in segments:
+            parts.append(tc[:, i:i + n])
+            i += int(L_)
+        T = n
+        f = np.fft.rfftfreq(T, tr)
+        P = np.mean([np.abs(np.fft.rfft(x - x.mean(1, keepdims=True), axis=1)) ** 2 for x in parts], axis=0)
+        tc_raw = parts
+    else:
+        T = tc.shape[1]
+        f = np.fft.rfftfreq(T, tr)
+        P = np.abs(np.fft.rfft(tc - tc.mean(1, keepdims=True), axis=1)) ** 2
+        tc_raw = [tc]
     if noise_var is not None:
         P = np.clip(P - T * np.asarray(noise_var, float)[:, None], 0, None)
     pos = f > 0
@@ -138,7 +150,7 @@ def spectral_measures(tc: np.ndarray, tr: float, band=(0.01, 0.10), resp_hz: flo
     # narrow peaks against the local spectrum (running median over about 0.1 Hz of the raw periodogram), so the
     # falling 1/f-like slope does not make the lowest searched frequency look like a peak
     from scipy.ndimage import median_filter, uniform_filter1d
-    raw = np.abs(np.fft.rfft(tc - tc.mean(1, keepdims=True), axis=1)) ** 2
+    raw = np.mean([np.abs(np.fft.rfft(x - x.mean(1, keepdims=True), axis=1)) ** 2 for x in tc_raw], axis=0)
     w = max(5, int(round(0.1 / (f[1] - f[0]))) | 1)
     base = median_filter(raw, size=(1, w), mode="nearest")
     Ps = uniform_filter1d(raw, 3, axis=1)
@@ -319,6 +331,7 @@ def load_inputs(folder) -> dict:
         return {"source": "icosahedral export", "atlas": ex.get("atlas", "ico1002_7"), "ids": ids, "networks": nets, "hemisphere": hemi,
                 "c0": npz["c0"], "c1": npz["c1"], "R": npz["R"], "noise_var": npz["noise_var"], "r": npz["r"],
                 "frames": npz["frames"] if "frames" in npz.files else None, "nuisance_rank": int(npz["nuisance_rank"]),
+                "segments": [int(x) for x in npz["segments"]] if "segments" in npz.files else None,
                 "frontend_dir": ex.get("frontend_dir"), "band_hz": (0.01, 0.1), "table_found": bool(table)}
     summ_rb = json.loads((F / "route_b.json").read_text())
     npz = np.load(F / "region_timecourses.npz")
@@ -337,7 +350,7 @@ def load_inputs(folder) -> dict:
     return {"source": "route B", "atlas": summ_rb.get("atlas", "200_7"), "ids": ids, "networks": nets, "hemisphere": hemi,
             "c0": npz["c0"][sel], "c1": c1[sel], "R": R[sel], "noise_var": npz["noise_var"][sel],
             "r": npz["r"][sel] if "r" in npz.files else None, "frames": frames,
-            "nuisance_rank": int(summ_rb.get("nuisance_rank") or 0), "frontend_dir": summ_rb.get("frontend_dir"),
+            "nuisance_rank": int(summ_rb.get("nuisance_rank") or 0), "frontend_dir": summ_rb.get("frontend_dir"), "segments": None,
             "band_hz": tuple(summ_rb.get("band_hz") or (0.01, 0.1))}
 
 
@@ -490,7 +503,7 @@ def surface_figures(out_dir, resources, z_min: float = 1.0) -> dict:
     return {"weights": files, "wta": str(out / "surface_wta.png")}
 
 
-def denoise_output(out, rb, inp, pr, tc, flags, tr, band, nets, nuisance_rank) -> dict:
+def denoise_output(out, rb, inp, pr, tc, flags, tr, band, nets, nuisance_rank, segments=None) -> dict:
     """Denoised parcel signals: the flagged components' time courses projected out of both channels of every usable
     parcel (one temporal projector, as for the motion regressors; it commutes with the split into b and a), over the
     frames the ICA used. Writes denoised.npz (channels, b in 1/s, a, removed time courses, degrees of freedom used),
@@ -517,7 +530,7 @@ def denoise_output(out, rb, inp, pr, tc, flags, tr, band, nets, nuisance_rank) -
     b0, _ = phys(c0, c1)
     b1, a1 = phys(d0, d1)
     with np.errstate(invalid="ignore", divide="ignore"):
-        inband = 1 - band_pass(b1, tr, band).var(1) / band_pass(b0, tr, band).var(1)
+        inband = 1 - band_pass(b1, tr, band, segments).var(1) / band_pass(b0, tr, band, segments).var(1)
         total = 1 - b1.var(1) / b0.var(1)
     ids_ok = np.asarray(inp["ids"])[ok]
     n_rm = int(len(rm))

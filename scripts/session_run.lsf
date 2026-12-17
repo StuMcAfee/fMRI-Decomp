@@ -1,0 +1,121 @@
+#!/bin/bash
+# One 4-echo run (patients' protocol) from the raw echoes to route B, one job:
+#   0. preflight: the echo-1 JSON sidecar's TR and echo times must match the config (stop otherwise: CLAUDE.md
+#      section 2, an acquisition fact that changes the design);
+#   1. mbme_tedana.py (pairing, motion correction, tedana baseline), keeping the motion-corrected echoes;
+#   2. front end on the RAW echoes with the MP-PCA noise check (report only; exit 3 = check says STOP, recorded);
+#   3. front end on the motion-corrected echoes with motion regression (outputs/phase2/<name>/mc);
+#   4. anatomy from the session T1 (registration QC figures must be checked before reading results);
+#   5. route B (Schaefer 200/7) for reference.
+# Surface steps and the parcel pipeline follow in separate jobs (scripts/submit_taskrest.sh).
+# Usage (login node, from the repository):
+#   bsub -q standard -n 8 -R "rusage[mem=4000] span[hosts=1]" -env "all" -J <name> -o logs/session_<name>_%J.log \
+#        "bash scripts/session_run.lsf <name> <echo-1 NIfTI> <T1 NIfTI> [config]"
+# Outputs: outputs/sessions/<name>/ (mbme_tedana OUT, raw front end, route B), outputs/phase2/<name>/mc, outputs/anatomy/<name>.
+set -uo pipefail
+NAME="${1:-}"; E1="${2:-}"; T1="${3:-}"; CFG="${4:-configs/default.yaml}"
+MBME="${MBME_PY_SCRIPT:-/research_jude/rgs01_jude/dept/DI/tir/vision_lab/stu/CSIMemphis/Analysis/Monitoring Visit/mbme_tedana.py}"
+TPY="${TEDANA_PY:-$HOME/miniconda3_new/envs/tedana/bin/python}"
+PY="${MEJOINT_PY:-$HOME/miniconda3_new/envs/mejoint/bin/python}"
+fail() { echo "PREFLIGHT FAILED: $*" >&2; exit 2; }
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" PYTHONUNBUFFERED=1
+[ -n "$NAME" ] || fail "first argument: run name"
+case "$NAME" in sub-*) fail "run names starting with sub- are reserved for the patient batch" ;; esac
+[ -f "$E1" ] || fail "echo-1 NIfTI not found: $E1"
+[ -f "$T1" ] || fail "T1 NIfTI not found: $T1"
+[ -f "$MBME" ] || fail "mbme_tedana.py not found: $MBME"
+[ -f "$CFG" ] || fail "config not found: $CFG"
+CFG="$(cd "$(dirname "$CFG")" && pwd)/$(basename "$CFG")"
+P="outputs/sessions/$NAME"; FE_RAW="$P/frontend_raw"; FE="outputs/phase2/$NAME/mc"; A="outputs/anatomy/$NAME"
+mkdir -p "$P"
+NT="${LSB_DJOB_NUMPROC:-8}"; export OMP_NUM_THREADS="$NT" MKL_NUM_THREADS="$NT" OPENBLAS_NUM_THREADS="$NT"
+
+# --- 0. acquisition check against the config (TR, echo times, number of echoes)
+TES="$("$PY" - "$E1" "$CFG" <<'PYEOF'
+import json, re, sys
+from pathlib import Path
+from mejoint import io
+e1, cfg = Path(sys.argv[1]), io.load_config(sys.argv[2])
+te_cfg, tr_cfg = [float(t) for t in cfg["acquisition"]["te_ms"]], float(cfg["acquisition"]["tr_s"])
+base = re.sub(r"\.nii(\.gz)?$", "", str(e1))
+tes, trs = [], []
+for k in range(1, 9):
+    j = Path(re.sub(r"_e1$", f"_e{k}", base) + ".json")
+    if not j.exists():
+        break
+    d = json.loads(j.read_text())
+    tes.append(round(float(d["EchoTime"]) * 1000, 2))
+    trs.append(float(d.get("RepetitionTime", "nan")))
+if not tes:
+    sys.exit(f"no JSON sidecars next to {e1}")
+if len(tes) != len(te_cfg) or max(abs(a - b) for a, b in zip(tes, te_cfg)) > 0.05 \
+        or not all(abs(t - tr_cfg) <= 0.005 for t in trs):
+    sys.exit(f"acquisition differs from the config: TEs {tes} ms, TR {trs} s vs config {te_cfg} ms, {tr_cfg} s")
+print(" ".join(str(t) for t in te_cfg))
+PYEOF
+)" || fail "acquisition check failed (see above): stop and ask before adapting the config"
+echo "== session run | $NAME | TEs $TES | $(date) | host $(hostname) | job ${LSB_JOBID:-interactive} | git $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
+
+# --- 1. preprocessing with the existing pipeline (FSL 6; bsub shells do not define `module`)
+for init in /usr/share/Modules/init/bash /etc/profile.d/modules.sh /cm/local/apps/environment-modules/*/init/bash; do
+    [ -f "$init" ] && { source "$init"; break; }
+done
+if command -v module >/dev/null 2>&1; then module load fsl/6 || echo "warning: module load fsl/6 failed"; fi
+export FSLOUTPUTTYPE=NIFTI_GZ
+find_run() { "$PY" - "$P/OUT" "$E1" <<'PYEOF'
+import json, sys
+from pathlib import Path
+out, e1 = Path(sys.argv[1]), Path(sys.argv[2]).resolve()
+for f in sorted(out.glob("*/result.json")):
+    try:
+        r = json.loads(f.read_text())
+    except ValueError:
+        continue
+    if r.get("input_echo1") and Path(r["input_echo1"]).resolve() == e1:
+        print(f.parent)
+        break
+PYEOF
+}
+RUN="$(find_run)"
+if [ -z "$RUN" ] || [ ! -f "$RUN/work/echo-1_desc-mc_bold.nii.gz" ]; then
+    [ -n "$RUN" ] && { echo "removing the failed run folder $RUN"; rm -rf "$RUN"; }
+    printf '%s\n' "$E1" > "$P/list.txt"
+    echo; echo "== [mbme_tedana] start $(date)"
+    # shellcheck disable=SC2086
+    "$TPY" "$MBME" run --list "$P/list.txt" --index 1 --out "$PWD/$P/OUT" --keep-intermediates \
+        --echo-times $TES --interp spline --ica-method robustica --n-robust-runs 30 --tedpca aic --tree tedana_orig --seed 42
+    echo "== [mbme_tedana] exit $? $(date)"
+    RUN="$(find_run)"
+fi
+[ -n "$RUN" ] || fail "no mbme_tedana run folder in $P/OUT for $E1 (see the output above)"
+[ -f "$RUN/work/echo-1_desc-mc_bold.nii.gz" ] || fail "$RUN has no motion-corrected echoes (work/)"
+echo "run folder: $RUN"
+
+# --- 2. raw echoes with the MP-PCA noise check (the study-wide echo noise ratios are used, as for the patients)
+if [ ! -f "$FE_RAW/summary.json" ]; then
+    echo; echo "== [front end, raw + MP-PCA check] start $(date)"
+    "$PY" -m mejoint.cli frontend --config "$CFG" --run-dir "$RUN" --source raw --out "$FE_RAW"
+    rc=$?
+    [ "$rc" = 0 ] || [ "$rc" = 3 ] || fail "raw front end failed (exit $rc)"
+    [ "$rc" = 3 ] && echo "NOTE: the MP-PCA noise check says STOP for this run (see $FE_RAW/summary.md); reported, not blocking"
+fi
+
+# --- 3. motion-corrected echoes
+if [ ! -f "$FE/c0.npy" ]; then
+    echo; echo "== [front end, motion-corrected] start $(date)"
+    "$PY" -m mejoint.cli frontend --config "$CFG" --run-dir "$RUN" --source mc --no-mppca --out "$FE" || fail "front end failed"
+fi
+
+# --- 4. anatomy
+if [ ! -f "$A/labels_200_7.nii.gz" ]; then
+    echo; echo "== [anatomy] start $(date)"
+    bash scripts/anatomy_run.lsf "$NAME" "$T1" || fail "anatomy failed"
+fi
+
+# --- 5. route B (reference)
+echo; echo "== [route B] start $(date)"
+"$PY" -m mejoint.cli route-b --config "$CFG" --frontend-dir "$FE" --anat-dir "$A" --out "$P/route_b/200_7" --atlas 200_7 \
+    || fail "route B failed"
+echo; echo "== done $(date)"
+echo "check: $PWD/$A/qc_epi_to_t1.png, qc_200_7.png; $PWD/$FE_RAW/summary.md (MP-PCA check); $PWD/$P/route_b/200_7/route_b.md"

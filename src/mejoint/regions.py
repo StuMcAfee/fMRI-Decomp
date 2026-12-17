@@ -106,8 +106,15 @@ def leftover_noise_spectral(r: np.ndarray, tr: float, f_min: float = 0.1, remove
 
 
 # ============================================================================ 3-4: band and shares
-def band_pass(x: np.ndarray, tr: float, band) -> np.ndarray:
-    """Ideal (FFT) band-pass along the last axis; mean removed."""
+def band_pass(x: np.ndarray, tr: float, band, segments=None) -> np.ndarray:
+    """Ideal (FFT) band-pass along the last axis; mean removed. segments: lengths of concatenated runs (2026-12-17,
+    task runs joined at parcel level): each run is filtered on its own, so nothing rings across a join."""
+    if segments is not None and len(segments) > 1:
+        out, i = [], 0
+        for n in segments:
+            out.append(band_pass(x[..., i:i + int(n)], tr, band))
+            i += int(n)
+        return np.concatenate(out, axis=-1)
     T = x.shape[-1]
     F = np.fft.rfft(x - x.mean(-1, keepdims=True), axis=-1)
     f = np.fft.rfftfreq(T, tr)
@@ -115,8 +122,12 @@ def band_pass(x: np.ndarray, tr: float, band) -> np.ndarray:
     return np.fft.irfft(F, n=T, axis=-1)
 
 
-def band_fraction(T: int, tr: float, band) -> float:
-    """Share of white-noise variance that falls in the band (FFT band-pass)."""
+def band_fraction(T: int, tr: float, band, segments=None) -> float:
+    """Share of white-noise variance that falls in the band (FFT band-pass); with segments, the frame-weighted
+    average over the runs."""
+    if segments is not None and len(segments) > 1:
+        n = np.asarray(segments, float)
+        return float(sum(band_fraction(int(k), tr, band) * k for k in n) / n.sum())
     f = np.fft.rfftfreq(T, tr)
     keep = (f >= band[0]) & (f <= band[1])
     wgt = np.where((f == 0) | ((T % 2 == 0) & (f == f[-1])), 1.0, 2.0)
@@ -153,17 +164,17 @@ def b_noise_variance(R: np.ndarray, nv: np.ndarray) -> np.ndarray:
 
 
 # ============================================================================ 5: coupling and integration
-def coupling(x: np.ndarray, noise_var: np.ndarray, tr: float, band, keep=None) -> dict:
+def coupling(x: np.ndarray, noise_var: np.ndarray, tr: float, band, keep=None, segments=None) -> dict:
     """x (P, T) region time courses (e.g. b), noise_var (P,) their white-noise variance. Band-passed covariance
     with the expected noise removed from the diagonal, and the matching correlation (noise-corrected variances).
     Regions whose noise-corrected variance is not positive get NaN rows. keep (T,) bool: frames that enter the
     covariance after filtering (censoring sensitivity; censored frames were interpolated before filtering)."""
     T = x.shape[1]
-    xb = band_pass(np.asarray(x, np.float64), tr, band)
+    xb = band_pass(np.asarray(x, np.float64), tr, band, segments)
     if keep is not None:
         xb = xb[:, np.asarray(keep, bool)]
     C = xb @ xb.T / xb.shape[1]
-    sig = np.diag(C) - np.asarray(noise_var, float) * band_fraction(T, tr, band)
+    sig = np.diag(C) - np.asarray(noise_var, float) * band_fraction(T, tr, band, segments)
     Cn = C.copy()
     np.fill_diagonal(Cn, sig)
     ok = sig > 0
@@ -172,7 +183,7 @@ def coupling(x: np.ndarray, noise_var: np.ndarray, tr: float, band, keep=None) -
         Rr = Cn / np.outer(d, d)
     np.fill_diagonal(Rr, np.where(ok, 1.0, np.nan))
     return {"cov": Cn, "corr": Rr, "signal_var": sig, "ok": ok, "x_band": xb,
-            "noise_band_var": np.asarray(noise_var, float) * band_fraction(T, tr, band)}
+            "noise_band_var": np.asarray(noise_var, float) * band_fraction(T, tr, band, segments)}
 
 
 def participation_ratio(C: np.ndarray) -> float:

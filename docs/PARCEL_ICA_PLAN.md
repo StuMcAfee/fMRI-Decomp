@@ -172,3 +172,7 @@ Proposed pre-set criteria:
 - Neural preservation: at least 90 % of each network's in-band energy kept.
 - Decision: `high_only` is adopted if whole removal keeps less than 90 % of N2's in-band energy and `high_only` keeps
   at least 90 % while still removing at least 50 % of B's whole-band energy; otherwise `whole` stays.
+
+## 10. Rest versus task (user, 2026-12-17)
+
+One healthy-volunteer session in the patients' protocol: rest (10 min) and two task-battery runs (5 min each). Each run goes through the whole chain on its own (`scripts/submit_taskrest.sh`). The task runs are joined at the parcel level (unit noise and zero mean per run; filters, spectra and nulls within runs), the rest run is split into halves of task-run length, and `mejoint rest-task-compare` reports reproducibility between equal-length independent pairs (rest halves; task runs) and the agreement of whole rest with the joined task data: matched stage 3 maps, partition agreement (adjusted Rand index) and beyond-first-pattern connectivity. Interpretation limits: the task runs differ in content; reproducibility depends on frames and noise level as well as on state; event timing would be needed to test evoked responses directly.
