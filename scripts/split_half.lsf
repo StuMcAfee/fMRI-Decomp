@@ -1,0 +1,43 @@
+#!/bin/bash
+# Split-half reproducibility of one run (user, 2026-12-18; first use: the 3-echo pilot, MB 2, TR 1.5 s):
+#   1. the run's icosahedral export cut into its first and second half (parcel-subset);
+#   2. the parcel pipeline on the whole run and on each half (current code, the run's config);
+#   3. the comparison table: k, coverage, reliability parts, dominance and integration per output; between the halves
+#      matched component maps, partition agreement (ARI) and connectivity beyond the brain-wide pattern.
+# Extra arguments name=folderA,folderB add other split-half pairs to the same table (parcel pipeline outputs), e.g.
+#   "4-echo rest halves=outputs/parcel_pipeline/taskrest_rest_half1,outputs/parcel_pipeline/taskrest_rest_half2".
+# Usage (login node, from the repository):
+#   bsub -q standard -n 4 -R "rusage[mem=6000] span[hosts=1]" -env "all" -J split_<run> -o logs/split_half_<run>_%J.log \
+#        "bash scripts/split_half.lsf <run> [config] [name=dirA,dirB ...]"
+# Outputs: outputs/route_b_surf/<run>_half{1,2}, outputs/parcel_pipeline/<run>{,_half1,_half2}, outputs/sessions/<run>/split_half/
+set -uo pipefail
+RUN="${1:-}"; CFG="${2:-}"; shift 2 2>/dev/null || shift $#
+PY="${MEJOINT_PY:-$HOME/miniconda3_new/envs/mejoint/bin/python}"
+fail() { echo "PREFLIGHT FAILED: $*" >&2; exit 2; }
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+EX="outputs/route_b_surf"; PP="outputs/parcel_pipeline"
+[ -n "$RUN" ] || fail "first argument: run name (folder in $EX)"
+[ -f "$EX/$RUN/ico1002_7/parcel_channels.npz" ] || fail "no icosahedral export for $RUN ($EX/$RUN/ico1002_7; scripts/surface_labels.lsf)"
+CARGS=(); if [ -n "$CFG" ]; then [ -f "$CFG" ] || fail "config $CFG not found"; CARGS=(--config "$CFG"); fi
+echo "== split half | $RUN | config ${CFG:-default} | $(date) | host $(hostname) | job ${LSB_JOBID:-interactive} | git $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
+N="$("$PY" -c "import numpy as np, sys; z=np.load(sys.argv[1]); print(len(z['frames']) if 'frames' in z.files else z['c0'].shape[1])" "$EX/$RUN/ico1002_7/parcel_channels.npz")"
+H=$((N / 2)); echo "frames: $N; halves of $H"
+"$PY" -m mejoint.cli parcel-subset --export "$EX/$RUN/ico1002_7" --out "$EX/${RUN}_half1/ico1002_7" --start 0 --stop "$H" || fail "subset failed"
+"$PY" -m mejoint.cli parcel-subset --export "$EX/$RUN/ico1002_7" --out "$EX/${RUN}_half2/ico1002_7" --start "$H" --stop $((2 * H)) || fail "subset failed"
+for n in "$RUN" "${RUN}_half1" "${RUN}_half2"; do
+    echo; echo "== [parcel pipeline] $n $(date)"
+    "$PY" -m mejoint.cli parcel-pipeline "${CARGS[@]}" --input "$EX/$n/ico1002_7" --out "$PP/$n" || fail "parcel pipeline failed for $n"
+done
+CMP=(--output "$RUN=$PP/$RUN" --output "$RUN half 1=$PP/${RUN}_half1" --output "$RUN half 2=$PP/${RUN}_half2"
+     --pair "$RUN halves=$PP/${RUN}_half1,$PP/${RUN}_half2")
+for extra in "$@"; do
+    name="${extra%%=*}"; a="${extra#*=}"; a1="${a%%,*}"; a2="${a#*,}"
+    if [ -f "$a1/pipeline.json" ] && [ -f "$a2/pipeline.json" ]; then
+        CMP+=(--output "$name 1=$a1" --output "$name 2=$a2" --pair "$name=$a1,$a2")
+    else
+        echo "warning: skipping $name (no pipeline.json in $a1 or $a2)"
+    fi
+done
+"$PY" -m mejoint.cli rest-task-compare --out "outputs/sessions/$RUN/split_half" "${CMP[@]}" || fail "comparison failed"
+echo "== done $(date): $PWD/outputs/sessions/$RUN/split_half/rest_task_comparison.md"
