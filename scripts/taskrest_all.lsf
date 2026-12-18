@@ -1,0 +1,29 @@
+#!/bin/bash
+# Rest and task joined into one analysis (user, 2026-12-18: "more minutes helped, let's see what happens"):
+#   1. the rest run and the two task runs joined at the parcel level (parcel-concat: each run scaled to unit noise
+#      and demeaned on its own; filters, spectra and circular shifts stay within each run);
+#   2. the parcel pipeline on the joined data (report.html);
+#   3. a side-by-side table with rest alone and task alone (rest-task-compare, no pairs).
+# Mixed states: the result describes covariance pooled over rest and task, not resting organisation.
+# Usage (login node, from the repository; after scripts/submit_taskrest.sh has finished):
+#   bsub -q standard -n 4 -R "rusage[mem=6000] span[hosts=1]" -env "all" -J all_taskrest -o logs/taskrest_all_%J.log \
+#        "bash scripts/taskrest_all.lsf [label] [config]"
+# Outputs: outputs/route_b_surf/<label>_all/ico1002_7, outputs/parcel_pipeline/<label>_all, outputs/sessions/<label>/all_vs_parts.md
+set -uo pipefail
+LABEL="${1:-taskrest}"; CFG="${2:-configs/taskrest.yaml}"
+PY="${MEJOINT_PY:-$HOME/miniconda3_new/envs/mejoint/bin/python}"
+fail() { echo "PREFLIGHT FAILED: $*" >&2; exit 2; }
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+EX="outputs/route_b_surf"; PP="outputs/parcel_pipeline"; ALL="${LABEL}_all"
+for r in "${LABEL}_rest" "${LABEL}_task1" "${LABEL}_task2"; do
+    [ -f "$EX/$r/ico1002_7/parcel_channels.npz" ] || fail "no icosahedral export for $r (scripts/submit_taskrest.sh first)"
+done
+echo "== rest + task joined | $LABEL | $(date) | host $(hostname) | job ${LSB_JOBID:-interactive} | git $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
+"$PY" -m mejoint.cli parcel-concat --exports "$EX/${LABEL}_rest/ico1002_7" "$EX/${LABEL}_task1/ico1002_7" "$EX/${LABEL}_task2/ico1002_7" \
+    --out "$EX/$ALL/ico1002_7" || fail "joining failed"
+"$PY" -m mejoint.cli parcel-pipeline --config "$CFG" --input "$EX/$ALL/ico1002_7" --out "$PP/$ALL" || fail "parcel pipeline failed"
+OUTS=(--output "rest + task=$PP/$ALL" --output "rest=$PP/${LABEL}_rest")
+[ -f "$PP/${LABEL}_task_joined/pipeline.json" ] && OUTS+=(--output "task joined=$PP/${LABEL}_task_joined")
+"$PY" -m mejoint.cli rest-task-compare --out "outputs/sessions/$LABEL/all" "${OUTS[@]}" || fail "comparison table failed"
+echo "== done $(date): $PWD/$PP/$ALL/report.html; table: $PWD/outputs/sessions/$LABEL/all/rest_task_comparison.md"
